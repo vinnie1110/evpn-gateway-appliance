@@ -1,0 +1,15 @@
+---
+# ansible-lint config for the test-only collection (network.evpn_gateway_test).
+#
+# The repo's own targets lint ansible/ (strict) and only yamllint test/ yml
+# files; this config makes explicit lane-role linting possible (Chai
+# requirement 2026-12-03: lint the shared roles AND the wrappers with the
+# same paths and dependencies).
+#
+# var-naming[no-role-prefix] is skipped deliberately: the lane roles share
+# one cross-role contract namespace (ega_test_*: run-vars facts consumed by
+# provisioning, assertions and teardown across roles and playbook
+# invocations). Per-role prefixes would break that contract. Everything
+# else in the min profile applies.
+skip_list:
+  - var-naming[no-role-prefix]

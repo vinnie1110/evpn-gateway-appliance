@@ -1,0 +1,15 @@
+---
+# Per-run setup for the real-AWS lifecycle lane (draft).
+# Allocates the CGW Elastic IPs, the throwaway key pair and the admin CIDR,
+# and records them in a vars file the later invocations (and the teardown
+# trap) consume: one cleanup identity for the whole run.
+
+- name: Real-AWS lane — per-run setup
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  tasks:
+    - name: Allocate this run's AWS resources
+      ansible.builtin.include_role:
+        name: network.evpn_gateway_test.ega_test_aws_run

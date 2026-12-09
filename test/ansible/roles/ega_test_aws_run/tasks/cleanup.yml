@@ -1,0 +1,128 @@
+---
+# Release the per-run AWS resources (idempotent, best-effort).
+# Called by ega_test_aws_teardown and usable standalone. A failure here
+# never aborts the cleanup path: leaks are reported by the tag-based EIP
+# verification and the key-pair check in ega_test_aws_teardown instead
+# (failed_when: false, not ignore_errors, per ansible-lint).
+#
+# Ownership reconciliation (Chai review round 2b): the exact Project-tag
+# lookup is ALWAYS performed — with a ledger, without one, or with a
+# partial one (AWS may have created an EIP whose response or checkpoint
+# was lost; the tag is the only complete record). Only tag-verified
+# allocation IDs are released: an unchecked ledger ID never authorizes a
+# release. Rows from the lookup are individually validated. A ledger ID
+# absent from the tag lookup is reported as unverified (fail-closed), not
+# silently skipped.
+#
+# The key pair name is DERIVED from the project (canonical project-key),
+# never trusted from the ledger.
+#
+# EIP discovery failures are isolated from the key-pair deletion so one
+# cannot prevent the other.
+
+- name: Entry guard (variables, project-name allowlist, check mode)
+  ansible.builtin.include_tasks: guard.yml
+
+# ── Discover this run's EIPs by exact ownership tag (always) ───────────
+- name: Discover this run's Elastic IPs by ownership tag
+  ansible.builtin.command:
+    argv:
+      - aws
+      - ec2
+      - describe-addresses
+      - --region
+      - "{{ evpn_aws_infra_aws_region }}"
+      - --filters
+      - "Name=tag:Project,Values={{ evpn_aws_infra_project_name }}"
+      - --query
+      - Addresses
+      - --output
+      - json
+  register: ega_test_eip_tag_lookup
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Validate the tag lookup and extract verified allocation IDs
+  # Per-row validation: each row must be a mapping with a nonempty
+  # AllocationId. A failed or malformed lookup leaves the verified set
+  # empty and the unverified flag set — fail-closed, never a silent pass.
+  block:
+    - name: The tag lookup must be a well-formed list
+      ansible.builtin.assert:
+        that:
+          - ega_test_eip_tag_lookup.rc | default(1) == 0
+          - ega_test_eip_tag_lookup.stdout | default('') != ''
+          - ega_test_eip_tag_lookup.stdout | default('') | from_json is sequence
+          - ega_test_eip_tag_lookup.stdout | default('') | from_json is not string
+          - ega_test_eip_tag_lookup.stdout | default('') | from_json is not mapping
+        fail_msg: could not read this run's Elastic IPs by ownership tag; refusing to release blindly
+    - name: Every discovered row must carry a nonempty allocation ID
+      ansible.builtin.assert:
+        that:
+          - item is mapping
+          - item.AllocationId is string
+          - item.AllocationId | length > 0
+      loop: "{{ ega_test_eip_tag_lookup.stdout | from_json }}"
+      loop_control:
+        label: "{{ item.AllocationId | default('malformed-row') }}"
+    # Distinct internal variable: -e @vars may define
+    # ega_test_eip_allocations at extra-var precedence, which a plain
+    # set_fact of the same name cannot override.
+    - name: Set the verified allocation IDs (tag-owned only)
+      ansible.builtin.set_fact:
+        ega_test_eip_verified_allocations: "{{ ega_test_eip_tag_lookup.stdout | from_json
+                                               | map(attribute='AllocationId') | list }}"
+  rescue:
+    - name: Record that EIP discovery failed (fail-closed)
+      ansible.builtin.set_fact:
+        ega_test_eip_verified_allocations: []
+        ega_test_eip_discovery_failed: true
+
+- name: Default the verified set when discovery was skipped cleanly
+  ansible.builtin.set_fact:
+    ega_test_eip_verified_allocations: "{{ ega_test_eip_verified_allocations | default([]) }}"
+    ega_test_eip_discovery_failed: "{{ ega_test_eip_discovery_failed | default(false) }}"
+
+- name: Report ledger IDs that the tag lookup could not verify
+  # Fail-closed accounting for the caller: a ledger ID with no tag match is
+  # neither released (no authorization) nor silently ignored.
+  ansible.builtin.set_fact:
+    ega_test_eip_unverified: "{{ ega_test_eip_allocations | default([])
+                                 | difference(ega_test_eip_verified_allocations) }}"
+
+- name: Release this run's CGW Elastic IPs (verified-owned only, each independently)
+  ansible.builtin.command:
+    argv:
+      - aws
+      - ec2
+      - release-address
+      - --region
+      - "{{ evpn_aws_infra_aws_region }}"
+      - --allocation-id
+      - "{{ item }}"
+  register: ega_test_eip_release
+  changed_when: true
+  failed_when: false
+  check_mode: false
+  loop: "{{ ega_test_eip_verified_allocations }}"
+  loop_control:
+    label: "{{ item }}"
+
+# ── Key pair: derived name, isolated from the EIP path ─────────────────
+- name: Delete the throwaway EC2 key pair (best effort)
+  # The name is always DERIVED from the project — the canonical
+  # project-key — never taken from the ledger.
+  ansible.builtin.command:
+    argv:
+      - aws
+      - ec2
+      - delete-key-pair
+      - --region
+      - "{{ evpn_aws_infra_aws_region }}"
+      - --key-name
+      - "{{ evpn_aws_infra_project_name }}-key"
+  register: ega_test_key_delete
+  changed_when: true
+  failed_when: false
+  check_mode: false

@@ -1,0 +1,150 @@
+---
+# Synthetic self-test for the per-tunnel PSK comparison (tasks/psk_compare.yml).
+#
+# The comparison must FAIL when the two keys of one VPN are merely swapped:
+# aggregate count/charset/uniqueness checks pass in that case, so only this
+# per-tunnel check catches it. Fixtures are inline, use documentation
+# addresses and fake keys; nothing here touches AWS.
+#
+# Every negative case records an expected-failure flag inside its rescue and
+# ASSERTS that flag afterwards, OUTSIDE the rescued block: if the comparison
+# unexpectedly succeeds, the rescue never runs, the flag stays false, and the
+# self-test FAILS (a rescued failure alone must never count as a pass).
+#
+# Cases:
+#   1. matching pair (different row order) -> passes
+#   2. swapped keys           -> must FAIL
+#   3. redacted AWS value     -> must FAIL
+#   4. case-only mismatch     -> must FAIL
+#   5. duplicate outside IP   -> must FAIL (ambiguous join)
+#   6. both sides empty       -> must FAIL
+#
+# Run with:  ansible-playbook ... --tags psk_selftest
+# (the caller tags the include so the real lanes never run this on live data)
+
+- name: Initialize the self-test expectations
+  ansible.builtin.set_fact:
+    ega_test_psk_selftest:
+      swapped: false
+      redacted: false
+      case_only: false
+      duplicate_ip: false
+      both_empty: false
+
+- name: Self-test case 1 — matching keys must pass (join is by address, not order)
+  ansible.builtin.include_tasks: psk_compare.yml
+  vars:
+    ega_test_psk_label: selftest-matching
+    ega_test_psk_handoff_tunnels:
+      - {outside_ip: 192.0.2.21, secret_preshared_key: aaaabbbbccccddddeeeeffffgggghhhh}
+      - {outside_ip: 192.0.2.22, secret_preshared_key: bbbbccccddddeeeeffffgggghhhhaaaa}
+    ega_test_psk_aws_tunnels:
+      # Deliberately different row order than the handoff side.
+      - {outside_ip_address: 192.0.2.22, pre_shared_key: bbbbccccddddeeeeffffgggghhhhaaaa}
+      - {outside_ip_address: 192.0.2.21, pre_shared_key: aaaabbbbccccddddeeeeffffgggghhhh}
+
+- name: Self-test case 2 — swapped keys must fail
+  block:
+    - name: Run the comparison on swapped keys
+      ansible.builtin.include_tasks: psk_compare.yml
+      vars:
+        ega_test_psk_label: selftest-swapped
+        ega_test_psk_handoff_tunnels:
+          - {outside_ip: 192.0.2.21, secret_preshared_key: aaaabbbbccccddddeeeeffffgggghhhh}
+          - {outside_ip: 192.0.2.22, secret_preshared_key: bbbbccccddddeeeeffffgggghhhhaaaa}
+        ega_test_psk_aws_tunnels:
+          # Swapped: each address carries the other tunnel's key.
+          - {outside_ip_address: 192.0.2.21, pre_shared_key: bbbbccccddddeeeeffffgggghhhhaaaa}
+          - {outside_ip_address: 192.0.2.22, pre_shared_key: aaaabbbbccccddddeeeeffffgggghhhh}
+  rescue:
+    - name: Record that the swapped-keys comparison failed
+      ansible.builtin.set_fact:
+        ega_test_psk_selftest: "{{ ega_test_psk_selftest | combine({'swapped': true}) }}"
+
+- name: Self-test case 3 — a redacted AWS value must fail
+  block:
+    - name: Run the comparison with a redacted AWS key
+      ansible.builtin.include_tasks: psk_compare.yml
+      vars:
+        ega_test_psk_label: selftest-redacted
+        ega_test_psk_handoff_tunnels:
+          - {outside_ip: 192.0.2.21, secret_preshared_key: aaaabbbbccccddddeeeeffffgggghhhh}
+          - {outside_ip: 192.0.2.22, secret_preshared_key: bbbbccccddddeeeeffffgggghhhhaaaa}
+        ega_test_psk_aws_tunnels:
+          # Redacted (Secrets-Manager PSK management): empty on the AWS side.
+          - {outside_ip_address: 192.0.2.21, pre_shared_key: ""}
+          - {outside_ip_address: 192.0.2.22, pre_shared_key: bbbbccccddddeeeeffffgggghhhhaaaa}
+  rescue:
+    - name: Record that the redacted-value comparison failed
+      ansible.builtin.set_fact:
+        ega_test_psk_selftest: "{{ ega_test_psk_selftest | combine({'redacted': true}) }}"
+
+- name: Self-test case 4 — a case-only key mismatch must fail
+  block:
+    - name: Run the comparison with a case-only mismatch
+      ansible.builtin.include_tasks: psk_compare.yml
+      vars:
+        ega_test_psk_label: selftest-case-only
+        ega_test_psk_handoff_tunnels:
+          - {outside_ip: 192.0.2.21, secret_preshared_key: aaaabbbbccccddddeeeeffffgggghhhh}
+          - {outside_ip: 192.0.2.22, secret_preshared_key: bbbbccccddddeeeeffffgggghhhhaaaa}
+        ega_test_psk_aws_tunnels:
+          # Same address, same characters — different case.
+          - {outside_ip_address: 192.0.2.21, pre_shared_key: AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHH}
+          - {outside_ip_address: 192.0.2.22, pre_shared_key: bbbbccccddddeeeeffffgggghhhhaaaa}
+  rescue:
+    - name: Record that the case-only comparison failed
+      ansible.builtin.set_fact:
+        ega_test_psk_selftest: "{{ ega_test_psk_selftest | combine({'case_only': true}) }}"
+
+- name: Self-test case 5 — a duplicate outside IP must fail (ambiguous join)
+  block:
+    - name: Run the comparison with a duplicate outside IP on one side
+      ansible.builtin.include_tasks: psk_compare.yml
+      vars:
+        ega_test_psk_label: selftest-duplicate-ip
+        # The SAME duplicated rows on both sides: every other join guard
+        # holds (nonempty, identical address sets, nonempty keys, exact
+        # key equality after the sort) — ONLY the distinctness guard can
+        # fire, so this case proves duplicate detection specifically.
+        ega_test_psk_handoff_tunnels:
+          - {outside_ip: 192.0.2.21, secret_preshared_key: aaaabbbbccccddddeeeeffffgggghhhh}
+          - {outside_ip: 192.0.2.21, secret_preshared_key: aaaabbbbccccddddeeeeffffgggghhhh}
+        ega_test_psk_aws_tunnels:
+          - {outside_ip_address: 192.0.2.21, pre_shared_key: aaaabbbbccccddddeeeeffffgggghhhh}
+          - {outside_ip_address: 192.0.2.21, pre_shared_key: aaaabbbbccccddddeeeeffffgggghhhh}
+  rescue:
+    - name: Record that the duplicate-IP comparison failed
+      ansible.builtin.set_fact:
+        ega_test_psk_selftest: "{{ ega_test_psk_selftest | combine({'duplicate_ip': true}) }}"
+
+- name: Self-test case 6 — both sides empty must fail (not pass by vacuous equality)
+  block:
+    - name: Run the comparison with empty inputs
+      ansible.builtin.include_tasks: psk_compare.yml
+      vars:
+        ega_test_psk_label: selftest-both-empty
+        ega_test_psk_handoff_tunnels: []
+        ega_test_psk_aws_tunnels: []
+  rescue:
+    - name: Record that the empty-input comparison failed
+      ansible.builtin.set_fact:
+        ega_test_psk_selftest: "{{ ega_test_psk_selftest | combine({'both_empty': true}) }}"
+
+- name: Every negative case must actually have failed
+  # Asserted OUTSIDE the rescued blocks: a rescued failure alone is not a
+  # pass — the flag proves the comparison itself rejected the fixture.
+  # The ONLY tasks inside the negative blocks are the comparator's own
+  # tasks, so any rescued failure originates in the comparator; an
+  # unrelated-task masquerade is structurally impossible here (unlike the
+  # lane's phase-5 blocks, which match the failed guard by name).
+  ansible.builtin.assert:
+    that:
+      - ega_test_psk_selftest.swapped
+      - ega_test_psk_selftest.redacted
+      - ega_test_psk_selftest.case_only
+      - ega_test_psk_selftest.duplicate_ip
+      - ega_test_psk_selftest.both_empty
+    fail_msg: >-
+      a negative self-test case unexpectedly PASSED the per-tunnel PSK
+      comparison: {{ ega_test_psk_selftest | to_json }}

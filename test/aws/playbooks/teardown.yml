@@ -1,0 +1,19 @@
+---
+# Teardown wrapper for the real-AWS lifecycle lane.
+#
+# One idempotent cleanup path (ega_test_aws_teardown): the shipped role's
+# teardown via FQCN + tasks_from (the shipped ansible/playbooks/
+# teardown-aws.yml references the role by its short name, which does not
+# resolve from the per-run collections path — REAL PR BUG, reported
+# upstream, not worked around beyond this wrapper), then survival probes
+# and the per-run resources (EIPs, key pair).
+
+- name: Teardown AWS infrastructure (lane)
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  tasks:
+    - name: Run the shared teardown path
+      ansible.builtin.include_role:
+        name: network.evpn_gateway_test.ega_test_aws_teardown

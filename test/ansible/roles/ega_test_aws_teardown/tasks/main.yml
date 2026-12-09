@@ -1,0 +1,403 @@
+---
+# One idempotent cleanup path for real-AWS lanes (draft).
+#
+# Invoked on normal exit, on failure (from the runner's trap, with
+# ega_test_teardown_enforce=false so the ORIGINAL failure is preserved) and
+# for explicit destroy. Works from partial provisioning.
+#
+# Structure (per Chai reviews 2026-12-03):
+#   - entry guard FIRST, outside every rescue path: the project name is
+#     allowlisted (mirroring the shipped project_name.yml — EC2 tag filters
+#     treat wildcards specially), so an invalid selector can never reach a
+#     probe or a deletion;
+#   - the shipped role's teardown (FQCN + tasks_from; the shipped
+#     ansible/playbooks/teardown-aws.yml bare-name bug is NOT worked around
+#     here — that stays PR feedback). Its failure is recorded, not fatal:
+#     the probes and per-run cleanup still run;
+#   - every probe is ISOLATED (own block/rescue) and validates status AND
+#     shape before accepting a result (a defined module field is not proof
+#     of an empty list; `is sequence` alone accepts strings, so sequences
+#     are additionally checked against string/mapping). Survivors are data
+#     (until+retries with failed_when:false); rescue entry means the read
+#     itself was invalid → unknown, never clean;
+#   - the per-run release (EIPs, key pair) is itself isolated: its failure
+#     cannot skip the verifications or the verdict;
+#   - verification is BY OWNERSHIP TAG (exact Project match), not by ledger
+#     ID alone: a lost ledger still verifies, and an already-released ID
+#     cannot turn a batch read into a false all-clear. The key-pair check
+#     accepts absence ONLY as the exact InvalidKeyPair.NotFound outcome;
+#   - verdict, computed last:
+#       survivors        any known live resource of this run
+#       could-not-verify any read invalid/unknown and no known survivor
+#       clean            everything known gone
+#
+# SCOPE of `clean` (deliberately narrow, documented): the probes cover the
+# resources the lane creates directly — VPN connections, customer gateways,
+# transit gateways, EC2 instances, Elastic IPs and the key pair. VPC-level
+# resources (subnets, security groups, internet gateways, TGW VPC
+# attachments) are owned and removed by the SHIPPED teardown: if it fails,
+# ega_test_teardown_role_failed=true and the verdict is could-not-verify,
+# never clean. `clean` means "no live-state rows remain for this project
+# and the shipped teardown succeeded": rows AWS still reports as deleting
+# have had their deletion initiated and are not counted as survivors.
+#
+# retries: 6 means the initial call plus 6 retries (7 calls, 6 sleeps) per
+# probe.
+
+- name: Entry guard (variables, project-name allowlist, check mode)
+  ansible.builtin.include_role:
+    name: network.evpn_gateway_test.ega_test_aws_run
+    tasks_from: guard
+
+- name: Initialize the teardown state
+  ansible.builtin.set_fact:
+    ega_test_teardown_unknown: false
+    ega_test_teardown_role_failed: false
+    ega_test_teardown_cleanup_failed: false
+    ega_test_teardown_survivors: []
+    ega_test_teardown_eip_leaks: 0
+    ega_test_teardown_key_leaks: 0
+
+- name: Run the full cleanup path
+  block:
+    # ── Shipped role teardown (failure recorded, not fatal) ──────────────
+    - name: Teardown the project's AWS infrastructure (role entry point)
+      block:
+        - name: Include the shipped teardown tasks
+          ansible.builtin.include_role:
+            name: network.evpn_gateway.evpn_aws_infra
+            tasks_from: teardown
+      rescue:
+        - name: Record the shipped teardown failure (probes still run)
+          ansible.builtin.set_fact:
+            ega_test_teardown_unknown: true
+            ega_test_teardown_role_failed: true
+
+    # ── Isolated probes ─────────────────────────────────────────────────
+    # Each probe: until+retries with failed_when:false (survivors are data,
+    # not a task failure), then explicit status+shape validation. A rescue
+    # entry means the READ was invalid (error, malformed output, wrong
+    # shape): that probe is unknown, never clean, and never skips the others.
+
+    - name: Probe the project's VPN connections
+      # no_log: VPN rows carry the PSKs in tunnel options (the shipped
+      # teardown censors the same read); only counts are ever reported.
+      block:
+        - name: Read the project's VPN connections until settled
+          amazon.aws.ec2_vpc_vpn_info:
+            region: "{{ evpn_aws_infra_aws_region }}"
+            filters:
+              "tag:Project": "{{ evpn_aws_infra_project_name }}"
+          register: ega_test_teardown_vpns_raw
+          until: >-
+            ega_test_teardown_vpns_raw.vpn_connections is defined
+            and ega_test_teardown_vpns_raw.vpn_connections
+            | rejectattr('state', 'in', ['deleted', 'deleting']) | list | length == 0
+          retries: 6
+          delay: 20
+          failed_when: false
+          no_log: true
+        - name: Validate and keep the VPN probe data
+          # Shape validation: a list, not a string or a mapping.
+          ansible.builtin.assert:
+            that:
+              - ega_test_teardown_vpns_raw.vpn_connections is sequence
+              - ega_test_teardown_vpns_raw.vpn_connections is not string
+              - ega_test_teardown_vpns_raw.vpn_connections is not mapping
+          no_log: true
+        - name: Keep the VPN probe data
+          ansible.builtin.set_fact:
+            ega_test_teardown_vpns: "{{ ega_test_teardown_vpns_raw.vpn_connections }}"
+          no_log: true
+      rescue:
+        - name: Mark the VPN probe unknown
+          ansible.builtin.set_fact:
+            ega_test_teardown_unknown: true
+            ega_test_teardown_vpns: []
+
+    # No customer-gateway info module exists in the pinned amazon.aws:
+    # read them through the CLI, exactly like the shipped role's vpn_handoff
+    # CGW read. CLI JSON uses capital-led keys (State, not state).
+    - name: Probe the project's customer gateways
+      block:
+        - name: Read the project's customer gateways until settled
+          ansible.builtin.command:
+            argv:
+              - aws
+              - ec2
+              - describe-customer-gateways
+              - --region
+              - "{{ evpn_aws_infra_aws_region }}"
+              - --filters
+              - "Name=tag:Project,Values={{ evpn_aws_infra_project_name }}"
+              - --query
+              - CustomerGateways
+              - --output
+              - json
+          register: ega_test_teardown_cgws_raw
+          changed_when: false
+          check_mode: false
+          until: >-
+            ega_test_teardown_cgws_raw.rc == 0
+            and (ega_test_teardown_cgws_raw.stdout | from_json
+                 | rejectattr('State', 'in', ['deleted', 'deleting']) | list | length == 0)
+          retries: 6
+          delay: 20
+          failed_when: false
+        - name: Validate and keep the CGW probe data
+          # rc==0 AND a JSON list (not string, not mapping).
+          ansible.builtin.assert:
+            that:
+              - ega_test_teardown_cgws_raw.rc == 0
+              - ega_test_teardown_cgws_raw.stdout | from_json is sequence
+              - ega_test_teardown_cgws_raw.stdout | from_json is not string
+              - ega_test_teardown_cgws_raw.stdout | from_json is not mapping
+        - name: Keep the CGW probe data
+          ansible.builtin.set_fact:
+            ega_test_teardown_cgws: "{{ ega_test_teardown_cgws_raw.stdout | from_json }}"
+      rescue:
+        - name: Mark the CGW probe unknown
+          ansible.builtin.set_fact:
+            ega_test_teardown_unknown: true
+            ega_test_teardown_cgws: []
+
+    - name: Probe the project's transit gateways
+      block:
+        - name: Read the transit gateways until this project's are gone
+          amazon.aws.ec2_transit_gateway_info:
+            region: "{{ evpn_aws_infra_aws_region }}"
+          register: ega_test_teardown_tgws_all
+          # The module has no tag filter: select this project's TGWs by
+          # tag here. The shipped role tags every TGW it creates with the
+          # project name.
+          until: >-
+            ega_test_teardown_tgws_all.transit_gateways is defined
+            and (ega_test_teardown_tgws_all.transit_gateways
+                 | selectattr('tags.Project', 'defined')
+                 | selectattr('tags.Project', 'equalto', evpn_aws_infra_project_name)
+                 | rejectattr('state', 'in', ['deleted', 'deleting']) | list | length == 0)
+          retries: 6
+          delay: 20
+          failed_when: false
+        - name: Validate and keep the TGW probe data
+          ansible.builtin.assert:
+            that:
+              - ega_test_teardown_tgws_all.transit_gateways is sequence
+              - ega_test_teardown_tgws_all.transit_gateways is not string
+              - ega_test_teardown_tgws_all.transit_gateways is not mapping
+        - name: Keep the TGW probe data
+          ansible.builtin.set_fact:
+            ega_test_teardown_tgws: "{{ ega_test_teardown_tgws_all.transit_gateways
+                                        | selectattr('tags.Project', 'defined')
+                                        | selectattr('tags.Project', 'equalto', evpn_aws_infra_project_name) }}"
+      rescue:
+        - name: Mark the TGW probe unknown
+          ansible.builtin.set_fact:
+            ega_test_teardown_unknown: true
+            ega_test_teardown_tgws: []
+
+    - name: Probe the project's EC2 instances
+      block:
+        - name: Read the project's EC2 instances until none survive
+          # shutting-down counts as a survivor: it is not gone yet, and the
+          # retries let it settle to terminated (which the filter excludes).
+          amazon.aws.ec2_instance_info:
+            region: "{{ evpn_aws_infra_aws_region }}"
+            filters:
+              "tag:Project": "{{ evpn_aws_infra_project_name }}"
+              instance-state-name: [pending, running, stopping, stopped, shutting-down]
+          register: ega_test_teardown_instances_raw
+          until: >-
+            ega_test_teardown_instances_raw.instances is defined
+            and ega_test_teardown_instances_raw.instances | length == 0
+          retries: 6
+          delay: 20
+          failed_when: false
+        - name: Validate and keep the instance probe data
+          ansible.builtin.assert:
+            that:
+              - ega_test_teardown_instances_raw.instances is sequence
+              - ega_test_teardown_instances_raw.instances is not string
+              - ega_test_teardown_instances_raw.instances is not mapping
+        - name: Keep the instance probe data
+          ansible.builtin.set_fact:
+            ega_test_teardown_instances: "{{ ega_test_teardown_instances_raw.instances }}"
+      rescue:
+        - name: Mark the instance probe unknown
+          ansible.builtin.set_fact:
+            ega_test_teardown_unknown: true
+            ega_test_teardown_instances: []
+
+    - name: Count this project's survivors (vpns, cgws, tgws, instances)
+      # no_log: the aggregate includes VPN rows, which carry PSKs.
+      ansible.builtin.set_fact:
+        ega_test_teardown_survivors: >-
+          {{ (ega_test_teardown_vpns | default([])
+             | rejectattr('state', 'in', ['deleted', 'deleting'])
+             + ega_test_teardown_cgws | default([])
+             | rejectattr('State', 'in', ['deleted', 'deleting'])
+             + ega_test_teardown_tgws | default([])
+             | rejectattr('state', 'in', ['deleted', 'deleting'])
+             + ega_test_teardown_instances | default([])) | list }}
+      no_log: true
+
+  # ── Per-run resources: ALWAYS released (isolated), then verified ──────
+  always:
+    - name: Release the run's per-run resources (EIPs, key pair)
+      # Isolated: a failure here is recorded and must not skip the
+      # verifications or the verdict below. cleanup.yml itself reconciles
+      # ownership against the exact Project tag and only releases
+      # verified-owned IDs; a failed discovery or an unverifiable ledger
+      # ID is fail-closed and marked unknown here.
+      block:
+        - name: Include the per-run cleanup tasks
+          ansible.builtin.include_role:
+            name: network.evpn_gateway_test.ega_test_aws_run
+            tasks_from: cleanup
+        - name: Fold cleanup's fail-closed outcomes into the state
+          ansible.builtin.set_fact:
+            ega_test_teardown_unknown: "{{ ega_test_teardown_unknown
+              or (ega_test_eip_discovery_failed | default(false))
+              or (ega_test_eip_unverified | default([]) | length > 0) }}"
+      rescue:
+        - name: Record the per-run cleanup failure (verification still runs)
+          ansible.builtin.set_fact:
+            ega_test_teardown_cleanup_failed: true
+            ega_test_teardown_unknown: true
+
+    - name: Verify this run's Elastic IPs are gone (by ownership tag)
+      # By Project tag, not by ledger ID: a lost ledger still verifies, and
+      # a batch read over stale allocation IDs cannot error its way to a
+      # false all-clear. This catches anything the release step missed.
+      block:
+        - name: Read this project's Elastic IPs by ownership tag
+          ansible.builtin.command:
+            argv:
+              - aws
+              - ec2
+              - describe-addresses
+              - --region
+              - "{{ evpn_aws_infra_aws_region }}"
+              - --filters
+              - "Name=tag:Project,Values={{ evpn_aws_infra_project_name }}"
+              - --query
+              - Addresses
+              - --output
+              - json
+          register: ega_test_teardown_eips_raw
+          changed_when: false
+          check_mode: false
+          failed_when: false
+        - name: Count leaked Elastic IPs
+          # A failed or malformed read is NOT zero leaks: it is unknown.
+          ansible.builtin.set_fact:
+            ega_test_teardown_eip_leaks: "{{ ega_test_teardown_eips_raw.stdout | from_json | length }}"
+          when:
+            - ega_test_teardown_eips_raw.rc | default(1) == 0
+            - ega_test_teardown_eips_raw.stdout | default('') != ''
+            - ega_test_teardown_eips_raw.stdout | default('') | from_json is sequence
+            - ega_test_teardown_eips_raw.stdout | default('') | from_json is not string
+            - ega_test_teardown_eips_raw.stdout | default('') | from_json is not mapping
+        - name: Mark the EIP verification unknown on a failed read
+          ansible.builtin.set_fact:
+            ega_test_teardown_unknown: true
+            ega_test_teardown_eip_leaks: 0
+          when: >-
+            (ega_test_teardown_eips_raw.rc | default(1) != 0
+             or ega_test_teardown_eips_raw.stdout | default('') == ''
+             or not (ega_test_teardown_eips_raw.stdout | default('') | from_json is sequence)
+             or (ega_test_teardown_eips_raw.stdout | default('') | from_json is string)
+             or (ega_test_teardown_eips_raw.stdout | default('') | from_json is mapping))
+      rescue:
+        - name: Mark the EIP verification unknown
+          ansible.builtin.set_fact:
+            ega_test_teardown_unknown: true
+            ega_test_teardown_eip_leaks: 0
+
+    - name: Verify the throwaway key pair is gone
+      # Absence is accepted ONLY as the exact InvalidKeyPair.NotFound
+      # outcome; any other nonzero exit (denied, expired, transport) is
+      # unknown. An empty ledger key name falls back to the canonical
+      # project key name (default(..., true) replaces the empty string the
+      # early ledger writes).
+      block:
+        - name: Read the run's key pair
+          ansible.builtin.command:
+            argv:
+              - aws
+              - ec2
+              - describe-key-pairs
+              - --region
+              - "{{ evpn_aws_infra_aws_region }}"
+              - --key-names
+              - "{{ ega_test_key_name | default(evpn_aws_infra_project_name ~ '-key', true) }}"
+              - --query
+              - KeyPairs
+              - --output
+              - json
+          register: ega_test_teardown_key_raw
+          changed_when: false
+          check_mode: false
+          failed_when: false
+        - name: Count leaked key pairs (rc == 0 means it exists)
+          ansible.builtin.set_fact:
+            ega_test_teardown_key_leaks: "{{ ega_test_teardown_key_raw.stdout | from_json | length }}"
+          when:
+            - ega_test_teardown_key_raw.rc | default(1) == 0
+            - ega_test_teardown_key_raw.stdout | default('') != ''
+            - ega_test_teardown_key_raw.stdout | default('') | from_json is sequence
+            - ega_test_teardown_key_raw.stdout | default('') | from_json is not string
+        - name: Accept absence only as the exact NotFound outcome
+          ansible.builtin.set_fact:
+            ega_test_teardown_key_leaks: 0
+          when: >-
+            'InvalidKeyPair.NotFound' in (ega_test_teardown_key_raw.stderr | default(''))
+        - name: Mark the key pair verification unknown otherwise
+          ansible.builtin.set_fact:
+            ega_test_teardown_unknown: true
+            ega_test_teardown_key_leaks: 0
+          when: >-
+            (ega_test_teardown_key_raw.rc | default(1) != 0
+             and 'InvalidKeyPair.NotFound' not in (ega_test_teardown_key_raw.stderr | default('')))
+      rescue:
+        - name: Mark the key pair verification unknown
+          ansible.builtin.set_fact:
+            ega_test_teardown_unknown: true
+            ega_test_teardown_key_leaks: 0
+
+    # ── Verdict and report (validated counts and flags only) ────────────
+    - name: Set the verdict from the validated probe results
+      # Known survivors win over unknowns; unknowns win over clean.
+      ansible.builtin.set_fact:
+        ega_test_teardown_verdict: >-
+          {{ 'survivors'
+             if (ega_test_teardown_survivors | length > 0
+                 or ega_test_teardown_eip_leaks | int > 0
+                 or ega_test_teardown_key_leaks | int > 0)
+             else ('could-not-verify' if ega_test_teardown_unknown else 'clean') }}
+
+    - name: Report the verdict (counts and flags only; no raw data)
+      # Unknown probes report 0 with the unknown flag set: the verdict
+      # above already refuses to call that clean.
+      ansible.builtin.debug:
+        msg: >-
+          teardown verdict: {{ ega_test_teardown_verdict }}
+          (vpns={{ ega_test_teardown_vpns | default([]) | rejectattr('state', 'in', ['deleted', 'deleting']) | list | length }},
+           cgws={{ ega_test_teardown_cgws | default([]) | rejectattr('State', 'in', ['deleted', 'deleting']) | list | length }},
+           tgws={{ ega_test_teardown_tgws | default([]) | rejectattr('state', 'in', ['deleted', 'deleting']) | list | length }},
+           instances={{ ega_test_teardown_instances | default([]) | length }},
+           eips={{ ega_test_teardown_eip_leaks | default(0) }},
+           keypair={{ ega_test_teardown_key_leaks | default(0) }},
+           any-probe-unknown={{ ega_test_teardown_unknown }},
+           shipped-teardown-failed={{ ega_test_teardown_role_failed }},
+           per-run-cleanup-failed={{ ega_test_teardown_cleanup_failed }})
+
+    # Callers preserving an earlier failure pass ega_test_teardown_enforce=false
+    # and read ega_test_teardown_verdict themselves.
+    - name: Fail on survivors or unverifiable state
+      ansible.builtin.assert:
+        that: ega_test_teardown_verdict == 'clean'
+        fail_msg: >-
+          teardown verdict was {{ ega_test_teardown_verdict }}:
+          project-tagged resources survived or could not be verified
+      when: ega_test_teardown_enforce | bool

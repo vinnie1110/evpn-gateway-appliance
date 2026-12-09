@@ -1,0 +1,5 @@
+---
+# defaults for ega_test_aws_teardown
+# Callers running this from a failure trap set enforce=false so the original
+# failure is preserved; they read ega_test_teardown_verdict instead.
+ega_test_teardown_enforce: true

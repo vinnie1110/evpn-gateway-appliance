@@ -1,0 +1,24 @@
+---
+# Shared entry guard for every real-AWS lane entry point (setup AND
+# teardown). Mirrors the shipped role's project_name.yml allowlist: EC2 tag
+# filters treat * and ? as wildcards and the CLI shorthand treats ',' as
+# OR, so a name carrying them could match — or delete — another project's
+# resources. An invalid selector must never reach a probe or a cleanup.
+
+- name: Require the lane guard variables
+  ansible.builtin.assert:
+    that:
+      - evpn_aws_infra_project_name is string
+      - evpn_aws_infra_project_name is match('^[A-Za-z0-9][A-Za-z0-9._-]*\Z')
+      - evpn_aws_infra_project_name | length <= 255
+      - evpn_aws_infra_aws_region is string
+      - evpn_aws_infra_aws_region is match('^[a-z]{2}(-gov)?-[a-z]+-\d\Z')
+    fail_msg: >-
+      pass evpn_aws_infra_project_name (letters, digits, '.', '_' and '-',
+      starting with a letter or digit — no wildcards or CLI shorthand) and
+      evpn_aws_infra_aws_region (an AWS region code)
+
+- name: Refuse check mode (these paths perform real mutations)
+  ansible.builtin.assert:
+    that: not ansible_check_mode
+    fail_msg: this path performs real AWS mutations; check mode is meaningless here

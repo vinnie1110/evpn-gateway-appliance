@@ -1,0 +1,220 @@
+---
+# Per-run AWS resources shared by every real-AWS test lane (draft).
+#
+# Runs on the Ansible controller (localhost, connection local). Allocates the
+# throwaway resources a lane run needs and records them in a run-vars file so
+# later ansible-playbook invocations (and the teardown path) share one cleanup
+# identity even if provisioning fails halfway: the CGW Elastic IPs, the
+# throwaway EC2 key pair and the runner's admin CIDR.
+#
+# Ownership and recovery (Chai reviews 2026-12-03):
+#   - every resource is TAGGED with Project=<project> at creation, so a
+#     teardown that lost the ledger can still find and release this run's
+#     resources by exact ownership tag;
+#   - the ledger (run-vars file) is CHECKPOINTED after every single EIP
+#     allocation, so a partial loop cannot orphan an allocation;
+#   - a REUSED identity is refused BEFORE creating anything — and the
+#     refusal requires VERIFIED absence (a failed read is a refusal to
+#     proceed, not a pass);
+#   - identity uniqueness is the RUNNER's contract (run.sh mints
+#     project-<epoch>-<pid> names): the reuse refusal is a safety net
+#     against crashed runs and manual misuse, not a distributed lock. Two
+#     concurrent runs must never share an identity.
+#
+# Elastic IP allocation/release and key-pair creation go through the aws CLI
+# (ansible.builtin.command, like the shipped role's vpn_handoff CGW read):
+# the amazon.aws.ec2_eip module in the pinned collection does not accept
+# allocation_id, and the lane's runner context always has the CLI.
+#
+# Inputs:
+#   evpn_aws_infra_project_name  unique per-run project tag (required,
+#                                allowlisted — see tasks/guard.yml)
+#   evpn_aws_infra_aws_region    region to run in (required)
+#   ega_test_cgw_ip_count        number of CGW Elastic IPs (default: 2)
+#   ega_test_run_vars_file       where to write the vars record (required
+#                                from the caller: an explicit path, never a
+#                                silently recomputed default)
+#
+# Outputs (facts + vars-file keys; the shared ega_test_* lane namespace):
+#   ega_test_cgw_ips        list of allocated public IPs (CGW addresses)
+#   ega_test_eip_allocations matching list of AllocationIds
+#   ega_test_key_name       throwaway EC2 key pair name
+#   ega_test_admin_cidr     runner egress IP /32 for admin-plane ingress
+#
+# Nothing here is secret; the key pair's private material is discarded on
+# creation (the lane never SSHes into the instances).
+
+- name: Entry guard (variables, project-name allowlist, check mode)
+  ansible.builtin.include_tasks: guard.yml
+
+- name: Require the remaining run inputs
+  ansible.builtin.assert:
+    that:
+      - ega_test_run_vars_file is defined
+      - ega_test_cgw_ip_count | int > 0
+    fail_msg: >-
+      pass ega_test_run_vars_file and a positive ega_test_cgw_ip_count
+
+# ── Identity-reuse refusal: verified absence, before creating anything ──
+# A project-tagged EIP or the project's key pair already existing means
+# this identity is taken (a crashed earlier run, or a name collision):
+# fail here rather than allocate duplicates the caller cannot own. A read
+# that fails or returns an unexpected shape is a REFUSAL to proceed, never
+# a pass.
+- name: Look for existing resources under this identity
+  ansible.builtin.command:
+    argv:
+      - aws
+      - ec2
+      - describe-addresses
+      - --region
+      - "{{ evpn_aws_infra_aws_region }}"
+      - --filters
+      - "Name=tag:Project,Values={{ evpn_aws_infra_project_name }}"
+      - --query
+      - Addresses
+      - --output
+      - json
+  register: ega_test_existing_addrs
+  changed_when: false
+  check_mode: false
+
+- name: The existing-resources read must be a well-formed list
+  ansible.builtin.assert:
+    that:
+      - ega_test_existing_addrs.rc == 0
+      - ega_test_existing_addrs.stdout | from_json is sequence
+      - ega_test_existing_addrs.stdout | from_json is not string
+      - ega_test_existing_addrs.stdout | from_json is not mapping
+    fail_msg: could not verify whether the identity is free (read failed or malformed); refusing to proceed
+
+- name: Refuse a reused run identity
+  ansible.builtin.assert:
+    that: ega_test_existing_addrs.stdout | from_json | length == 0
+    fail_msg: >-
+      Project-tagged Elastic IPs already exist for
+      {{ evpn_aws_infra_project_name }}: the identity is in use (crashed run?).
+      Run the teardown path first.
+
+- name: Look for the project's existing key pair
+  ansible.builtin.command:
+    argv:
+      - aws
+      - ec2
+      - describe-key-pairs
+      - --region
+      - "{{ evpn_aws_infra_aws_region }}"
+      - --key-names
+      - "{{ evpn_aws_infra_project_name }}-key"
+      - --query
+      - KeyPairs
+      - --output
+      - json
+  register: ega_test_existing_key
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Refuse a reused key pair name (only a verified NotFound is absence)
+  # rc != 0 with InvalidKeyPair.NotFound in stderr = the name is free.
+  # Any other nonzero result (denied, expired credentials, transport) is
+  # a refusal to proceed, never a pass.
+  ansible.builtin.assert:
+    that: >-
+      ega_test_existing_key.rc == 0
+      or 'InvalidKeyPair.NotFound' in (ega_test_existing_key.stderr | default(''))
+    fail_msg: >-
+      could not verify whether key pair {{ evpn_aws_infra_project_name }}-key
+      is free (read failed for a reason other than NotFound); refusing to proceed
+
+- name: Refuse if the key pair actually exists
+  ansible.builtin.assert:
+    that: ega_test_existing_key.rc != 0
+    fail_msg: >-
+      key pair {{ evpn_aws_infra_project_name }}-key already exists: the
+      identity is in use. Run the teardown path first.
+
+# ── Egress IP: real IPv4 validation, explicit error handling ────────────
+- name: Determine the runner's public egress IP (primary service)
+  # errors='ignore': a lookup failure yields an empty string and takes the
+  # fallback path instead of failing the play with a templating error.
+  ansible.builtin.set_fact:
+    ega_test_egress_ip: "{{ lookup('url', 'https://checkip.amazonaws.com', timeout=10, errors='ignore') | trim }}"
+
+- name: Fall back to the secondary egress-IP service
+  ansible.builtin.set_fact:
+    ega_test_egress_ip: "{{ lookup('url', 'https://api.ipify.org', timeout=10, errors='ignore') | trim }}"
+  when: ega_test_egress_ip | ansible.utils.ipaddr('ipv4') != ega_test_egress_ip
+
+- name: The egress IP must be a bare valid IPv4 address (admin CIDR cannot be open)
+  # ipaddr('ipv4') passes CIDR notation through unchanged: reject prefix
+  # notation explicitly so the admin CIDR is never "a.b.c.d/24".
+  ansible.builtin.assert:
+    that:
+      - "'/' not in ega_test_egress_ip"
+      - ega_test_egress_ip | ansible.utils.ipaddr('ipv4') == ega_test_egress_ip
+    fail_msg: could not determine a valid bare IPv4 runner egress IP for the admin CIDR
+
+# ── CGW Elastic IPs: tagged at creation, ledger checkpointed per item ───
+# Unattached Elastic IPs serve as the appliances' customer gateway IPs:
+# genuinely public (the role's preflight rejects TEST-NET addresses) but
+# unreachable by AWS, keeping control-plane-only lanes control-plane-only.
+- name: Allocate the CGW Elastic IPs for this run
+  ansible.builtin.include_tasks: allocate_one_eip.yml
+  loop: "{{ range(1, ega_test_cgw_ip_count | int + 1) | list }}"
+  loop_control:
+    label: "cgw-ip-{{ item }}"
+
+- name: Every allocated IP must carry its allocation ID
+  ansible.builtin.assert:
+    that:
+      - ega_test_eip_allocations | length == ega_test_cgw_ips | length
+      - ega_test_cgw_ips | select('in', ['', None]) | list | length == 0
+      - ega_test_eip_allocations | select('in', ['', None]) | list | length == 0
+
+# ── Throwaway EC2 key pair: tagged at creation, private material discarded ──
+- name: Create the throwaway EC2 key pair
+  # The lane never SSHes into the instances; the shipped role just requires
+  # a key pair to exist. --query KeyPairId keeps the private key material
+  # out of the command's captured output.
+  ansible.builtin.command:
+    argv:
+      - aws
+      - ec2
+      - create-key-pair
+      - --region
+      - "{{ evpn_aws_infra_aws_region }}"
+      - --key-name
+      - "{{ evpn_aws_infra_project_name }}-key"
+      - --tag-specifications
+      - "ResourceType=key-pair,Tags=[{Key=Project,Value={{ evpn_aws_infra_project_name }}}]"
+      - --query
+      - KeyPairId
+      - --output
+      - text
+  register: ega_test_key_create
+  changed_when: true
+  check_mode: false
+
+- name: The key pair must have been created
+  ansible.builtin.assert:
+    that:
+      - ega_test_key_create.rc == 0
+      - ega_test_key_create.stdout | trim is match('^key-[0-9a-f]{8,}\Z')
+
+- name: Record the key pair and the full run identity
+  ansible.builtin.set_fact:
+    ega_test_key_name: "{{ evpn_aws_infra_project_name }}-key"
+    ega_test_admin_cidr: "{{ ega_test_egress_ip }}/32"
+
+- name: Write the complete run-vars record
+  ansible.builtin.copy:
+    dest: "{{ ega_test_run_vars_file }}"
+    mode: "0600"
+    content: >-
+      {{ {'ega_test_cgw_ips': ega_test_cgw_ips,
+          'ega_test_eip_allocations': ega_test_eip_allocations,
+          'ega_test_key_name': ega_test_key_name,
+          'ega_test_admin_cidr': ega_test_admin_cidr,
+          'evpn_aws_infra_admin_cidr': ega_test_admin_cidr,
+          'evpn_aws_infra_ssh_key_name': ega_test_key_name} | to_nice_json }}

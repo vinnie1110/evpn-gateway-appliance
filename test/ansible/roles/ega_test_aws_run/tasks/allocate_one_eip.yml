@@ -1,0 +1,56 @@
+---
+# Allocate ONE CGW Elastic IP and checkpoint it into the ledger immediately
+# (included in a loop by tasks/main.yml). Per-item checkpointing: a failure
+# on a later item cannot orphan an earlier allocation — the ledger and the
+# Project tag both exist from the first allocation on.
+
+- name: Allocate one CGW Elastic IP for this run
+  # PublicIp AND AllocationId come from the SAME AllocateAddress response;
+  # the Project tag makes the allocation discoverable by exact ownership
+  # even if the ledger is lost.
+  ansible.builtin.command:
+    argv:
+      - aws
+      - ec2
+      - allocate-address
+      - --region
+      - "{{ evpn_aws_infra_aws_region }}"
+      - --tag-specifications
+      - "ResourceType=elastic-ip,Tags=[{Key=Project,Value={{ evpn_aws_infra_project_name }}}]"
+      - --query
+      - "{PublicIp: PublicIp, AllocationId: AllocationId}"
+      - --output
+      - json
+  register: ega_test_eip_one
+  changed_when: true
+  check_mode: false
+
+- name: The allocation must be a well-formed object
+  ansible.builtin.assert:
+    that:
+      - ega_test_eip_one.stdout | from_json is mapping
+      - (ega_test_eip_one.stdout | from_json).PublicIp is string
+      - (ega_test_eip_one.stdout | from_json).AllocationId is string
+      - (ega_test_eip_one.stdout | from_json).PublicIp | ansible.utils.ipaddr('ipv4') == (ega_test_eip_one.stdout | from_json).PublicIp
+    fail_msg: allocate-address returned an unexpected shape (not a PSK-bearing API; raw output is in the log context)
+
+- name: Record the allocation in memory and in the ledger
+  ansible.builtin.set_fact:
+    ega_test_cgw_ips: "{{ ega_test_cgw_ips | default([]) + [(ega_test_eip_one.stdout | from_json).PublicIp] }}"
+    ega_test_eip_allocations: "{{ ega_test_eip_allocations | default([]) + [(ega_test_eip_one.stdout | from_json).AllocationId] }}"
+
+- name: Checkpoint the ledger after this allocation
+  # Written after EVERY item: partial loops leave a complete record of
+  # everything that succeeded. The record carries BOTH namespaces (the
+  # lane's ega_test_* keys and the shipped role's evpn_aws_infra_* inputs)
+  # so a single -e @vars.json feeds every later invocation.
+  ansible.builtin.copy:
+    dest: "{{ ega_test_run_vars_file }}"
+    mode: "0600"
+    content: >-
+      {{ {'ega_test_cgw_ips': ega_test_cgw_ips,
+          'ega_test_eip_allocations': ega_test_eip_allocations,
+          'ega_test_key_name': '',
+          'ega_test_admin_cidr': ega_test_egress_ip ~ '/32',
+          'evpn_aws_infra_admin_cidr': ega_test_egress_ip ~ '/32',
+          'evpn_aws_infra_ssh_key_name': ''} | to_nice_json }}

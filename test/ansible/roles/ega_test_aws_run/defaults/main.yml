@@ -1,0 +1,5 @@
+---
+# defaults for ega_test_aws_run
+ega_test_cgw_ip_count: 2
+# ega_test_run_vars_file is deliberately NOT defaulted: the caller must
+# pass an explicit path (the ledger's location is part of the run identity).

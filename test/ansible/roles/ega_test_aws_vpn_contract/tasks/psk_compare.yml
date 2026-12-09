@@ -1,0 +1,67 @@
+---
+# Parameterized per-tunnel PSK comparison (used by the contract role AND its
+# self-test; never include directly from a playbook).
+#
+# Inputs (tunnel lists of dicts):
+#   ega_test_psk_handoff_tunnels  [{outside_ip, secret_preshared_key}]
+#   ega_test_psk_aws_tunnels      [{outside_ip_address, pre_shared_key}]
+#   ega_test_psk_label            sanitized diagnostic label
+#
+# Rules (Chai-validated 2026-12-03):
+#   - exactly two tunnels per side, with two DISTINCT nonempty outside IPs;
+#   - identical outside-IP sets on both sides (never join by list order);
+#   - exact case-sensitive key equality per outside IP;
+#   - missing, duplicate, empty or redacted values fail BEFORE the
+#     comparison (never count as an equality pass) — AWS Secrets-Manager
+#     PSK management redacts PSKs from the VPN API response;
+#   - sanitized diagnostics only: counts and addresses, never keys.
+
+- name: Normalize both sides to {outside_ip, psk} pairs
+  ansible.builtin.set_fact:
+    _ega_test_psk_handoff: >-
+      {%- set out = [] -%}
+      {%- for t in ega_test_psk_handoff_tunnels -%}
+      {%-   set _ = out.append({'outside_ip': t.outside_ip, 'psk': t.secret_preshared_key}) -%}
+      {%- endfor -%}
+      {{ out }}
+    _ega_test_psk_aws: >-
+      {%- set out = [] -%}
+      {%- for t in ega_test_psk_aws_tunnels -%}
+      {%-   set _ = out.append({'outside_ip': t.outside_ip_address, 'psk': t.pre_shared_key}) -%}
+      {%- endfor -%}
+      {{ out }}
+  no_log: true
+
+- name: Assert the per-tunnel PSK contract for {{ ega_test_psk_label }}
+  # The join is by outside IP: distinctness and set equality are asserted
+  # first, so sorting both sides by the join key makes the positional key
+  # comparison exact and unambiguous — and case-sensitive (Jinja ==).
+  ansible.builtin.assert:
+    that:
+      # Exactly two tunnels per side.
+      - _ega_test_psk_handoff | length == 2
+      - _ega_test_psk_aws | length == 2
+      # Two distinct, nonempty outside IPs per side (duplicates = ambiguous
+      # join: fail before comparing keys).
+      - _ega_test_psk_handoff | map(attribute='outside_ip') | select('in', ['', None]) | list | length == 0
+      - _ega_test_psk_aws | map(attribute='outside_ip') | select('in', ['', None]) | list | length == 0
+      - _ega_test_psk_handoff | map(attribute='outside_ip') | unique | length == 2
+      - _ega_test_psk_aws | map(attribute='outside_ip') | unique | length == 2
+      # Identical address sets on both sides.
+      - _ega_test_psk_handoff | map(attribute='outside_ip') | sort == _ega_test_psk_aws | map(attribute='outside_ip') | sort
+      # No missing, empty or redacted key on either side (a redacted value
+      # would otherwise compare unequal — or worse, equal on both sides).
+      - _ega_test_psk_handoff | map(attribute='psk') | select('in', ['', None]) | list | length == 0
+      - _ega_test_psk_aws | map(attribute='psk') | select('in', ['', None]) | list | length == 0
+      # Exact case-sensitive key equality per outside IP.
+      - >-
+        _ega_test_psk_handoff | sort(attribute='outside_ip') | map(attribute='psk') | list
+        == _ega_test_psk_aws | sort(attribute='outside_ip') | map(attribute='psk') | list
+    fail_msg: >-
+      {{ ega_test_psk_label }}: per-tunnel PSK comparison failed
+      (handoff tunnels={{ _ega_test_psk_handoff | length }},
+       aws tunnels={{ _ega_test_psk_aws | length }}):
+      the outside-IP sets differ, a value is missing/duplicated/redacted,
+      or a key does not match its tunnel's AWS-returned value.
+      No keys are printed.
+  no_log: true

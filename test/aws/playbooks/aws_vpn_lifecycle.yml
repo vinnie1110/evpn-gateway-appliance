@@ -1,0 +1,246 @@
+---
+# Real-AWS VPN lifecycle test (draft). See test/aws/README.md.
+# Control-plane only: the CGW IPs are unattached Elastic IPs AWS can never
+# reach, so nothing here asserts IKE/BGP UP — that stays in the emulated e2e lane.
+#
+# Run via test/aws/run.sh (unique project name, forced teardown, log capture).
+# Shared assertions live in network.evpn_gateway_test.ega_test_aws_vpn_contract.
+
+- name: Real-AWS VPN lifecycle — negative preflight
+  # Run as a SEPARATE ansible-playbook invocation (run.sh uses --tags).
+  # vars passed to include_role persist for the host across plays within one
+  # ansible-playbook process, so the reserved ASN used here would leak into
+  # the provisioning play if they shared a process.
+  tags: [negative_preflight]
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  vars:
+    tunnel:
+      type: ipsec
+      network_cidr: 10.44.44.0/24
+  tasks:
+    - name: The lane requires its guard variables
+      ansible.builtin.assert:
+        that:
+          - evpn_aws_infra_project_name is defined
+          - evpn_aws_infra_aws_region is defined
+          - ega_aws_lane_log is defined
+        fail_msg: run this through test/aws/run.sh
+
+    # ── Phase 1: preflight must reject bad inputs before creating anything ──
+    # The rescue records a flag that is asserted OUTSIDE the block, and only
+    # when the INTENDED assertion failed (matched on the failed task's
+    # assertion text — a PSK-bearing task's failed result is never dumped).
+    - name: Give ONE appliance the reserved ASN (in-memory override)
+      # The rebased PR requires a multihoming pair to have DISTINCT ASNs, so
+      # a shared include_role bgp override would trip the distinctness
+      # assertion first (masquerade). Override a single appliance instead:
+      # the per-item reserved-ASN guard is then the assertion that fires.
+      # add_host beats inventory vars; separate invocation, so the override
+      # never leaks into the provisioning run.
+      ansible.builtin.add_host:
+        name: appliance-a
+        groups: onprem_appliances
+        bgp:
+          onprem_asn: 7224
+    - name: Provisioning with a reserved ASN must fail before creating resources
+      block:
+        - name: Attempt provisioning with AWS-reserved ASN 7224
+          # No IP override needed: the appliances' CGW IPs are the run's
+          # allocated Elastic IPs — genuinely public (preflight rejects
+          # TEST-NET), so the reserved-ASN guard is the one that fires,
+          # not the public-IP guard masquerading as it.
+          ansible.builtin.include_role:
+            name: network.evpn_gateway.evpn_aws_infra
+      rescue:
+        - name: Record whether the RESERVED-ASN assertion is what failed
+          # Looped asserts carry per-item assertions in results[]; single
+          # asserts at the top level. Never dumps the failed result (a
+          # PSK-bearing task's result must not be printed).
+          ansible.builtin.set_fact:
+            ega_test_neg_asn_rejected: "{{ 'customer_gateway_asn not in' in (ega_test_fail_text) }}"
+          vars:
+            ega_test_fail_text: >-
+              {%- set ega_test_fail_text = [] -%}
+              {%- if ansible_failed_result.assertion is defined -%}
+              {%-   set _ = ega_test_fail_text.append(ansible_failed_result.assertion) -%}
+              {%- endif -%}
+              {%- if ansible_failed_result.msg is defined -%}
+              {%-   set _ = ega_test_fail_text.append(ansible_failed_result.msg) -%}
+              {%- endif -%}
+              {%- for r in ansible_failed_result.results | default([]) -%}
+              {%-   set _ = ega_test_fail_text.append(r.assertion | default('')) -%}
+              {%-   set _ = ega_test_fail_text.append(r.msg | default('')) -%}
+              {%- endfor -%}
+              {{ ega_test_fail_text | join(' ') }}
+      always:
+        - name: The rejected run created no VPN connection (no writes before rejection)
+          amazon.aws.ec2_vpc_vpn_info:
+            region: "{{ evpn_aws_infra_aws_region }}"
+            filters:
+              "tag:Project": "{{ evpn_aws_infra_project_name }}"
+          register: ega_test_neg_vpns
+        - name: Assert zero project VPNs exist
+          ansible.builtin.assert:
+            that: ega_test_neg_vpns.vpn_connections | length == 0
+
+    - name: The reserved ASN must be rejected by the ASN guard itself
+      # Asserted OUTSIDE the rescued block: an unrelated failure in the
+      # attempt must not count as the expected rejection.
+      ansible.builtin.assert:
+        that: ega_test_neg_asn_rejected | default(false) | bool
+        fail_msg: >-
+          the reserved-ASN provisioning attempt failed, but not at the
+          reserved-ASN guard — an unrelated failure masqueraded as the
+          expected rejection
+
+- name: Real-AWS VPN lifecycle
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  vars:
+    # Two appliances to exercise per-appliance CGW/VPN creation and the
+    # distinct-IP / distinct-inside-CIDR / distinct-ASN preflight rules
+    # (the rebased PR requires a distinct-ASN multihoming pair; the ASNs
+    # live in the inventory now). Their CGW IPs are the unattached Elastic
+    # IPs allocated by the setup play: genuinely public (preflight rejects
+    # TEST-NET), yet unreachable by AWS (nothing is attached), so this
+    # stays a control-plane test.
+    # Derived from the inventory: the two appliances' CGW IPs (the allocated EIPs).
+    ega_test_appliances: "{{ groups['onprem_appliances'] | map('extract', hostvars) | map(attribute='evpn_aws_infra_vpn_customer_gateway_ip') | list }}"
+    # Each VPN's tunnels as reported by the module (customer_gateway_configuration
+    # is raw XML and is never parsed; the role itself uses options.tunnel_options).
+    ega_test_tunnels: >-
+      {{ ega_test_vpns.vpn_connections | map(attribute='options.tunnel_options') | flatten }}
+    tunnel:
+      type: ipsec
+      network_cidr: 10.44.44.0/24
+  tasks:
+    # ── Phase 2: real provisioning with pinned tunnel options ──
+    - name: Provision the fabric and the two appliances' VPNs
+      ansible.builtin.include_role:
+        name: network.evpn_gateway.evpn_aws_infra
+
+    # ── Phase 3: read the VPNs back through the public API ──
+    - name: Read the project's VPN connections
+      amazon.aws.ec2_vpc_vpn_info:
+        region: "{{ evpn_aws_infra_aws_region }}"
+        filters:
+          "tag:Project": "{{ evpn_aws_infra_project_name }}"
+          state: available
+      register: ega_test_vpns
+
+    # ── Phases 3/3b/4/6: shared contract + PSK + hygiene assertions ──
+    - name: Assert the read-only handoff contract deploy.yml depends on
+      ansible.builtin.include_role:
+        name: network.evpn_gateway.evpn_aws_infra
+        tasks_from: vpn_handoff
+
+    - name: Assert the VPN and PSK contracts and log hygiene
+      ansible.builtin.include_role:
+        name: network.evpn_gateway_test.ega_test_aws_vpn_contract
+
+    # ── Phase 5: guards that must fail (for the INTENDED reason) ──
+    # Same standard as the self-test: the rescue records a flag matched on
+    # the intended failed assertion, asserted OUTSIDE the block. An
+    # unrelated failure must not masquerade as the expected rejection.
+    - name: Initialize the phase-5 expectations
+      ansible.builtin.set_fact:
+        ega_test_rerun_rejected: false
+        ega_test_asn_rejected: false
+
+    - name: Re-provisioning with a project VPN present must fail at preflight
+      block:
+        - name: Attempt a second provisioning run
+          ansible.builtin.include_role:
+            name: network.evpn_gateway.evpn_aws_infra
+      rescue:
+        - name: Record whether the RE-RUN guard is what failed
+          # Shipped target: "Require teardown before reprovisioning a project
+          # VPN" in vpn_preflight.yml — matched on its fail message.
+          ansible.builtin.set_fact:
+            ega_test_rerun_rejected: "{{ 'A project VPN already exists' in (ega_test_fail_text) }}"
+          vars:
+            ega_test_fail_text: >-
+              {%- set ega_test_fail_text = [] -%}
+              {%- if ansible_failed_result.assertion is defined -%}
+              {%-   set _ = ega_test_fail_text.append(ansible_failed_result.assertion) -%}
+              {%- endif -%}
+              {%- if ansible_failed_result.msg is defined -%}
+              {%-   set _ = ega_test_fail_text.append(ansible_failed_result.msg) -%}
+              {%- endif -%}
+              {%- for r in ansible_failed_result.results | default([]) -%}
+              {%-   set _ = ega_test_fail_text.append(r.assertion | default('')) -%}
+              {%-   set _ = ega_test_fail_text.append(r.msg | default('')) -%}
+              {%- endfor -%}
+              {{ ega_test_fail_text | join(' ') }}
+
+    - name: The re-run rejection must come from the re-run guard
+      ansible.builtin.assert:
+        that: ega_test_rerun_rejected | bool
+        fail_msg: >-
+          the re-provisioning attempt failed, but not at the project-VPN
+          re-run guard — an unrelated failure masqueraded as the rejection
+
+    - name: A handoff with a mismatched ASN must fail
+      block:
+        - name: Give ONE appliance a mismatched ASN (in-memory override)
+          # Per-host inventory ASNs win over include_role vars in the
+          # role's appliance extraction, so the wrong ASN is injected the
+          # same way as the reserved one: add_host on one appliance. The
+          # override is last in this play and never reaches the teardown
+          # trap (separate invocation, fresh inventory).
+          ansible.builtin.add_host:
+            name: appliance-a
+            groups: onprem_appliances
+            bgp:
+              onprem_asn: 64999
+        - name: Attempt the handoff with the wrong ASN
+          ansible.builtin.include_role:
+            name: network.evpn_gateway.evpn_aws_infra
+            tasks_from: vpn_handoff
+      rescue:
+        - name: Record whether the ASN guard is what failed
+          # Shipped target: "Require each appliance's customer gateway IP and
+          # ASN to match AWS" in vpn_handoff.yml.
+          ansible.builtin.set_fact:
+            ega_test_asn_rejected: "{{ 'customer_gateway_asn' in (ega_test_fail_text) }}"
+          vars:
+            ega_test_fail_text: >-
+              {%- set ega_test_fail_text = [] -%}
+              {%- if ansible_failed_result.assertion is defined -%}
+              {%-   set _ = ega_test_fail_text.append(ansible_failed_result.assertion) -%}
+              {%- endif -%}
+              {%- if ansible_failed_result.msg is defined -%}
+              {%-   set _ = ega_test_fail_text.append(ansible_failed_result.msg) -%}
+              {%- endif -%}
+              {%- for r in ansible_failed_result.results | default([]) -%}
+              {%-   set _ = ega_test_fail_text.append(r.assertion | default('')) -%}
+              {%-   set _ = ega_test_fail_text.append(r.msg | default('')) -%}
+              {%- endfor -%}
+              {{ ega_test_fail_text | join(' ') }}
+
+    - name: The handoff rejection must come from the ASN guard
+      ansible.builtin.assert:
+        that: ega_test_asn_rejected | bool
+        fail_msg: >-
+          the mismatched-ASN handoff failed, but not at the CGW/ASN match
+          guard — an unrelated failure masqueraded as the rejection
+
+- name: Real-AWS VPN lifecycle — per-tunnel PSK comparison self-test
+  # Synthetic fixtures only (documentation addresses, fake keys); no AWS
+  # access. Proves the per-tunnel comparison catches swapped keys and
+  # redacted values that the aggregate checks pass.
+  tags: [psk_selftest]
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  tasks:
+    - name: Run the PSK comparison self-test
+      ansible.builtin.include_role:
+        name: network.evpn_gateway_test.ega_test_aws_vpn_contract
+        tasks_from: psk_selftest

@@ -1,0 +1,154 @@
+---
+# VPN contract assertions shared by the real-AWS lanes (draft).
+#
+# Consumes what the lanes already have:
+#   - ega_test_vpns           ec2_vpc_vpn_info result for the project
+#                             (state=available), read by the caller
+#   - evpn_aws_infra_vpn      the role's read-only handoff fact (set by the
+#                             caller via tasks_from: vpn_handoff)
+#   - ega_aws_lane_log        the run log path, for secret hygiene
+#
+# Asserts, in order:
+#   phase 3  the provisioned VPN contract: count, Name tags, two tunnels per
+#            VPN, the pinned tunnel options, the inventory's inside CIDRs;
+#   phase 3b the PSK contract: count, charset, case-sensitive uniqueness,
+#            and PER-TUNNEL preservation against the AWS-returned value for
+#            the same tunnel (matched by outside IP, within the same VPN);
+#   phase 4  the handoff schema deploy.yml depends on;
+#   phase 6  secret hygiene: no PSK appears in the run log.
+#
+# Everything touching PSKs runs under no_log and emits sanitized diagnostics
+# only (counts, addresses), never keys.
+
+- name: Assert the VPN contract (count, tags, two tunnels, pinned options)
+  ansible.builtin.assert:
+    that:
+      - ega_test_vpns.vpn_connections | length == ega_test_appliances | length
+      - >-
+        ega_test_vpns.vpn_connections | map(attribute='tags.Name') | sort ==
+        ega_test_appliances
+        | map('regex_replace', '^', evpn_aws_infra_project_name ~ '-vpn-') | sort
+      # Two tunnels per VPN.
+      - ega_test_tunnels | length == 2 * (ega_test_appliances | length)
+      # Pinned options on every tunnel of every VPN (see vpn.yml): the
+      # complete per-tunnel lists are asserted (singleton lists), not just
+      # the first entry.
+      - ega_test_tunnels | map(attribute='ike_versions') | map('length') | unique(case_sensitive=True) == [1]
+      - ega_test_tunnels | map(attribute='ike_versions') | flatten | map(attribute='value') | unique(case_sensitive=True) == ['ikev2']
+      - ega_test_tunnels | map(attribute='phase1_encryption_algorithms') | map('length') | unique(case_sensitive=True) == [1]
+      - ega_test_tunnels | map(attribute='phase1_encryption_algorithms') | flatten | map(attribute='value') | unique(case_sensitive=True) == ['AES256-GCM-16']
+      - ega_test_tunnels | map(attribute='phase1_integrity_algorithms') | map('length') | unique(case_sensitive=True) == [1]
+      - ega_test_tunnels | map(attribute='phase1_integrity_algorithms') | flatten | map(attribute='value') | unique(case_sensitive=True) == ['SHA2-256']
+      - ega_test_tunnels | map(attribute='phase1_dh_group_numbers') | map('length') | unique(case_sensitive=True) == [1]
+      - ega_test_tunnels | map(attribute='phase1_dh_group_numbers') | flatten | map(attribute='value') | map('int') | unique(case_sensitive=True) == [14]
+      - ega_test_tunnels | map(attribute='phase2_encryption_algorithms') | map('length') | unique(case_sensitive=True) == [1]
+      - ega_test_tunnels | map(attribute='phase2_encryption_algorithms') | flatten | map(attribute='value') | unique(case_sensitive=True) == ['AES256-GCM-16']
+      - ega_test_tunnels | map(attribute='phase2_integrity_algorithms') | map('length') | unique(case_sensitive=True) == [1]
+      - ega_test_tunnels | map(attribute='phase2_integrity_algorithms') | flatten | map(attribute='value') | unique(case_sensitive=True) == ['SHA2-256']
+      - ega_test_tunnels | map(attribute='phase2_dh_group_numbers') | map('length') | unique(case_sensitive=True) == [1]
+      - ega_test_tunnels | map(attribute='phase2_dh_group_numbers') | flatten | map(attribute='value') | map('int') | unique(case_sensitive=True) == [14]
+      - ega_test_tunnels | map(attribute='phase1_lifetime_seconds') | map('int') | unique == [28800]
+      - ega_test_tunnels | map(attribute='phase2_lifetime_seconds') | map('int') | unique == [3600]
+      - ega_test_tunnels | map(attribute='dpd_timeout_action') | unique == ['clear']
+      - ega_test_tunnels | map(attribute='startup_action') | unique == ['add']
+      # Per-VPN inside CIDRs: each VPN's tunnels carry exactly ITS
+      # appliance's /30s (a global multiset could not catch a cross-VPN
+      # swap). Asserted per VPN below, after the shared list checks.
+  # tunnel_options carries the PSKs: never print them.
+  no_log: true
+
+- name: Assert each VPN's inside CIDRs belong to its own appliance
+  # The VPN's Name tag is project-vpn-<cgw-ip>: match the inventory
+  # appliance whose CGW IP is that suffix. The project name is
+  # regex-escaped (the guard allows '.', which is a regex wildcard).
+  ansible.builtin.assert:
+    that:
+      - item.options.tunnel_options | map(attribute='tunnel_inside_cidr') | sort
+        == (groups['onprem_appliances'] | map('extract', hostvars)
+            | selectattr('evpn_aws_infra_vpn_customer_gateway_ip', 'defined')
+            | selectattr('evpn_aws_infra_vpn_customer_gateway_ip', 'equalto',
+                         item.tags.Name | regex_replace('^' ~ (evpn_aws_infra_project_name | regex_escape) ~ '-vpn-', ''))
+            | map(attribute='evpn_aws_infra_vpn_tunnel_inside_cidrs') | flatten | sort)
+      # Exactly one inventory appliance must match that suffix: a broken
+      # join is a failure, not a skipped row.
+      - (groups['onprem_appliances'] | map('extract', hostvars)
+         | selectattr('evpn_aws_infra_vpn_customer_gateway_ip', 'defined')
+         | selectattr('evpn_aws_infra_vpn_customer_gateway_ip', 'equalto',
+                      item.tags.Name | regex_replace('^' ~ (evpn_aws_infra_project_name | regex_escape) ~ '-vpn-', ''))
+         | list | length) == 1
+  loop: "{{ ega_test_vpns.vpn_connections }}"
+  loop_control:
+    label: "{{ item.tags.Name }}"
+  no_log: true
+
+- name: Collect the generated PSKs in memory for the later checks
+  ansible.builtin.set_fact:
+    ega_test_psks: "{{ ega_test_tunnels | map(attribute='pre_shared_key') | list }}"
+  no_log: true
+
+- name: Assert AWS generated valid 32-character PSKs (aggregate checks)
+  # AWS pre-shared keys: letters, digits, periods, underscores, no leading
+  # zero (AWS tunnel-options docs); generated defaults are 32 chars.
+  # \Z full-match: Python's `$` also matches before a trailing newline.
+  # unique(case_sensitive=True): ansible-core's unique defaults to
+  # case-insensitive dedup, which would mask a case-only key collision.
+  ansible.builtin.assert:
+    that:
+      - ega_test_psks | length == 2 * (ega_test_appliances | length)
+      - ega_test_psks | select('match', '^(?!0)[A-Za-z0-9._]{32}\Z') | list | length == ega_test_psks | length
+      - ega_test_psks | unique(case_sensitive=True) | length == ega_test_psks | length
+  no_log: true
+
+# ── Per-tunnel PSK preservation ─────────────────────────────────────────
+# Aggregate count/charset/uniqueness can pass with SWAPPED keys. Compare
+# each handoff key against the AWS-returned value for the same tunnel,
+# matched by outside IP WITHIN the same VPN (never across VPNs, never by
+# list order). See tasks/psk_compare.yml for the comparison rules.
+
+- name: Compare the handoff keys against AWS, one VPN at a time
+  ansible.builtin.include_tasks: psk_compare.yml
+  vars:
+    ega_test_psk_label: "handoff-vs-aws {{ item.tags.Name }}"
+    # Handoff side: the read-only fact, keyed by the VPN's CGW IP, which is
+    # the suffix of the VPN's Name tag (project-vpn-<cgw-ip>).
+    ega_test_psk_handoff_tunnels: >-
+      {{ evpn_aws_infra_vpn[item.tags.Name
+         | regex_replace('^' ~ evpn_aws_infra_project_name ~ '-vpn-', '')].tunnels }}
+    # AWS side: the same VPN's tunnel options as returned by the API.
+    ega_test_psk_aws_tunnels: "{{ item.options.tunnel_options }}"
+  loop: "{{ ega_test_vpns.vpn_connections }}"
+  loop_control:
+    label: "{{ item.tags.Name }}"
+  no_log: true
+
+- name: Assert the handoff schema matches what deploy.yml consumes
+  ansible.builtin.assert:
+    that:
+      - evpn_aws_infra_vpn is defined
+      - evpn_aws_infra_vpn | length == ega_test_appliances | length
+      - >-
+        evpn_aws_infra_vpn | dict2items | map(attribute='value.tunnels') | flatten | length
+        == 2 * (ega_test_appliances | length)
+      - >-
+        evpn_aws_infra_vpn | dict2items | map(attribute='value.tunnels') | flatten
+        | rejectattr('outside_ip', 'defined') | list | length == 0
+  no_log: true
+
+# ── Secret hygiene (PHASE-LOCAL scan) ───────────────────────────────────
+# Direct substring check per key: regex_findall returns non-overlapping
+# matches, so a leaked key preceded by a same-class character could be
+# missed. SCOPE: this scans the log as of the end of the contract phase —
+# it does NOT cover the phase-5 guards or the trap teardown that run
+# afterwards (those are covered by the same no_log discipline on every
+# PSK-bearing task; a whole-run scan cannot run from inside this role).
+- name: Read the run log for the secret-hygiene check
+  ansible.builtin.set_fact:
+    ega_test_lane_log_text: "{{ lookup('file', ega_aws_lane_log) }}"
+  no_log: true
+
+- name: The run log (through this phase) must not contain any generated PSK
+  ansible.builtin.assert:
+    that:
+      - ega_test_psks | select('in', ega_test_lane_log_text) | list | length == 0
+    fail_msg: a generated PSK leaked into the run log
+  no_log: true
